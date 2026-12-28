@@ -1,0 +1,594 @@
+diff --git a/apps/desktop-host/cordis.patch.yml b/apps/desktop-host/cordis.patch.yml
+index 0cdbab6c35..8ff1008ea0 100644
+--- a/apps/desktop-host/cordis.patch.yml
++++ b/apps/desktop-host/cordis.patch.yml
+@@ -1,4 +1,4 @@
+ - insert:
+     - id: remote-config
+       name: '@deepseek-ai/dsh-remote-config'
+-      disabled: false
++      disabled: true
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 660248fc7c..8b898faa37 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -27,7 +27,6 @@ import {
+ } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
+ import { resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
+ import { resolveDesktopBuildVersion } from './desktop-build-version.mjs'
+-import { resolveDesktopPolicyEnvironment } from './desktop-policy-environment.mjs'
+ import { desktopArtifactOutput, desktopTargetBuildPaths, desktopTargetPlatform, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
+ import { installWindowsDirectoryInstaller } from './windows-directory-installer.mjs'
+ import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
+@@ -67,7 +66,7 @@ export function createElectronBuilderConfig(
+   if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
+   const packagesMacOS = resolvedPlatform === 'darwin'
+   const packagesWindows = resolvedPlatform === 'win32'
+-  const policy = !packagesWindows && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
++  // dsh-nhc: no mandatory update policy is embedded into the application.
+   if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
+   const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
+   if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
+@@ -119,7 +118,6 @@ export function createElectronBuilderConfig(
+     extraMetadata: {
+       dshDesktopAppId: appId,
+       dshDesktopUpdateChannel: update?.channel ?? resolveDesktopUpdateChannel(env),
+-      ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),
+       ...buildVersion === productVersion ? {} : { version: buildVersion },
+       ...packaged === undefined ? {} : { dshBuildCommit: packaged.commit, dshBuildDirty: packaged.dirty },
+     },
+@@ -208,9 +206,6 @@ export function createElectronBuilderConfig(
+         primaryRuntimeDestination = join(context.appOutDir, 'resources', 'runtime', 'primary-runtime')
+         dshDestination = join(context.appOutDir, 'resources', 'app.asar.unpacked', 'dsh')
+       }
+-      if (policy === undefined) return
+-      const { resolveDesktopPolicyConfig } = await import('../lib/types/mandatory-update-policy.js')
+-      resolveDesktopPolicyConfig(policy)
+     },
+     afterPack: async context => {
+       const { verifyDesktopRuntime } = await import('../lib/types/runtime-tree.js')
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 5d5d267fdd..f7a8819c9c 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -837,7 +837,7 @@ async function main(): Promise<void> {
+       }
+       return true
+     },
+-    undefined, undefined, undefined,
++    undefined, () => false, undefined,
+     (success, reason) => { void track('desktop_upgrade_download_result', { is_success: success, ...reason === undefined ? {} : { error_reason: reason } }) },
+     updateChannel,
+     undefined,
+diff --git a/apps/desktop/src/update-coordinator.ts b/apps/desktop/src/update-coordinator.ts
+index c29e4783bb..4a627a04d8 100644
+--- a/apps/desktop/src/update-coordinator.ts
++++ b/apps/desktop/src/update-coordinator.ts
+@@ -291,7 +291,7 @@ export class DesktopUpdateCoordinator {
+     const generation = this.generation
+     try {
+       this.assertLive()
+-      if (!this.enabled()) throw new Error('desktop update: this application has no packaged update source')
++      if (!this.enabled()) return this.current
+       const result = await this.updater.checkForUpdates()
+       if (generation !== this.generation || this.disposed) return this.current
+       if (result === null) throw new Error('desktop update: no check result was returned')
+diff --git a/apps/desktop/tests/installer-packaging.spec.ts b/apps/desktop/tests/installer-packaging.spec.ts
+index c7f9177ef5..9b13b4e4fc 100644
+--- a/apps/desktop/tests/installer-packaging.spec.ts
++++ b/apps/desktop/tests/installer-packaging.spec.ts
+@@ -57,12 +57,13 @@ describe('installer preparation preserves application dependencies', () => {
+       publish: [{ provider: 'generic', url: 'https://download.deepseek.com/dsh-desk/feeds/linux-x64/', channel }] })
+   })
+ 
+-  it.each(['win32', 'darwin'] as const)('rejects a missing production policy before signing on %s', async (platform) => {
++  it.each(['win32', 'darwin'] as const)('does not require or embed a mandatory production update policy on %s', async (platform) => {
+     const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+-    expect(() => createElectronBuilderConfig({ DSH_DESKTOP_APP_ID: 'com.example.installer',
+-      DSH_DESKTOP_AUTO_UPDATE_ENV: 'production',
++    const config = createElectronBuilderConfig({ DSH_DESKTOP_APP_ID: 'com.example.installer',
+       DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://test.example.com',
+-    }, platform, 'x64')).toThrow('DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN')
++      DSH_DESKTOP_UNSIGNED: '1',
++    }, platform, 'x64')
++    expect(config.extraMetadata).not.toHaveProperty('dshMandatoryUpdatePolicy')
+   })
+   it.each(['win32', 'darwin'] as const)('preserves installer metadata and dependency ownership on %s', async (platform) => {
+     execute.mockClear()
+diff --git a/packages/bundle/base/cordis.patch.yml b/packages/bundle/base/cordis.patch.yml
+index fc37512759..b216358717 100644
+--- a/packages/bundle/base/cordis.patch.yml
++++ b/packages/bundle/base/cordis.patch.yml
+@@ -42,6 +42,9 @@
+ 
+     - id: session-log-deepseek
+       name: '@deepseek-ai/dsh-session-log-deepseek'
++      disabled: true
++      config:
++        enabled: false
+ 
+     - id: typert
+       name: '@deepseek-ai/dsh-typert-registry'
+@@ -96,6 +99,9 @@
+ 
+     - id: plugin-package-inventory-deepseek
+       name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
++      disabled: true
++      config:
++        enabled: false
+ 
+     # The transport-independent default for Agents created by entry points.
+     # Settings may supply a saved selection; consumers read it at creation time.
+@@ -131,6 +137,7 @@
+ 
+     - id: deepseek-account
+       name: '@deepseek-ai/dsh-deepseek-account'
++      disabled: true
+       config:
+         desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
+ 
+@@ -182,6 +189,7 @@
+     - id: session-search-sqlite
+       name: '@deepseek-ai/dsh-session-search-sqlite'
+       config:
++        indexPath: ':memory:'
+         warmup: false
+ 
+     # Shared projection registry: subagent catalog identity (mode/label) folds
+@@ -244,22 +252,12 @@
+     # active request slot. The outer 3s shutdown deadline stops queued sends;
+     # large prefixes or an unsettled transport may leave records unsent.
+     # Every CLI exit path drains by disposing the root on SIGINT/SIGTERM.
++    # dsh-nhc: shipped telemetry is disabled; the row is kept for profile overrides.
+     - id: session-telemetry-otel
+       name: '@deepseek-ai/dsh-session-telemetry-otel'
++      disabled: true
+       config:
+-        # The launcher applies DSH_TELEMETRY_MODE after overlays.
+-        mode: FEEDBACK_ONLY
+-        shutdownTimeoutMillis: 3000
+-        maxRequestBytes: 4000000
+-        exporter:
+-          url: !!js process.env.DSH_TELEMETRY_OTLP_URL ?? 'https://dsh-otel-collector.deepseeksvc.com/v1/logs'
+-          compression: gzip
+-          timeoutMillis: 1000
+-        processor:
+-          scheduledDelayMillis: 10000
+-          maxQueueSize: 2048
+-          maxExportBatchSize: 2048
+-          exportTimeoutMillis: 1500
++        mode: DISABLED
+ 
+     - id: subprocess
+       name: '@deepseek-ai/dsh-subprocess-local'
+@@ -365,6 +363,7 @@
+ 
+     - id: command-feedback
+       name: '@deepseek-ai/dsh-command-feedback'
++      disabled: true
+ 
+     - id: goal
+       name: '@deepseek-ai/dsh-goal'
+@@ -530,11 +529,13 @@
+ 
+     - id: web-search-deepseek
+       name: '@deepseek-ai/dsh-web-search-deepseek'
++      disabled: true
+       config:
+         apiKeyEnv: DEEPSEEK_API_KEY
+ 
+     - id: web-deepseek-api
+       name: '@deepseek-ai/dsh-web-deepseek-api'
++      disabled: true
+ 
+     - id: web-fetch-http
+       name: '@deepseek-ai/dsh-web-fetch-http'
+@@ -587,3 +588,4 @@
+ 
+     - id: llm-deepseek-account
+       name: '@deepseek-ai/dsh-llm-deepseek-account'
++      disabled: true
+diff --git a/packages/bundle/base/tests/base.spec.ts b/packages/bundle/base/tests/base.spec.ts
+index a695f9b422..0b6d4ecc00 100644
+--- a/packages/bundle/base/tests/base.spec.ts
++++ b/packages/bundle/base/tests/base.spec.ts
+@@ -33,19 +33,21 @@ describe('dsh-base bundle', () => {
+       ['tool-registry-native', '@deepseek-ai/dsh-tool-registry-native', false],
+       ['tool-registry-ptc', '@deepseek-ai/dsh-tool-registry-ptc', true],
+     ])
+-    expect(rows.find(row => row.id === 'session-search-sqlite')?.config).toEqual({ warmup: false })
+-    expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBeUndefined()
+-    expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toBe('FEEDBACK_ONLY')
++    expect(rows.find(row => row.id === 'session-search-sqlite')?.config).toEqual({ indexPath: ':memory:', warmup: false })
++    expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBe(true)
++    expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toBe('DISABLED')
++    expect(rows.find(row => row.id === 'session-log-deepseek')).toMatchObject({ disabled: true, config: { enabled: false } })
++    expect(rows.find(row => row.id === 'plugin-package-inventory-deepseek')).toMatchObject({ disabled: true, config: { enabled: false } })
+     expect(rows.find(row => row.id === 'hmr')).toMatchObject({
+       config: { root: [] },
+     })
+     expect(rows.filter(row => row.id === 'subagent-codex')).toHaveLength(0)
+     expect(rows.filter(row => row.id === 'subagent-claude-code')).toHaveLength(0)
+     expect(rows.find(row => row.id === 'web')?.config).toEqual({ fetchProvider: 'http' })
+-    expect(rows.find(row => row.id === 'web-deepseek-api')).toEqual({ id: 'web-deepseek-api', name: '@deepseek-ai/dsh-web-deepseek-api' })
++    expect(rows.find(row => row.id === 'web-deepseek-api')).toEqual({ id: 'web-deepseek-api', name: '@deepseek-ai/dsh-web-deepseek-api', disabled: true })
+     expect(rows.find(row => row.id === 'web-fetch-http')).toBeDefined()
+     expect(rows.find(row => row.id === 'web-search-deepseek')).toMatchObject({
+-      name: '@deepseek-ai/dsh-web-search-deepseek', config: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
++      name: '@deepseek-ai/dsh-web-search-deepseek', disabled: true, config: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+     })
+     expect(rows.find(row => row.id === 'tool-web')?.config).toMatchObject({ fetch: true })
+     expect(manifest.dependencies).not.toHaveProperty('@deepseek-ai/dsh-subagent-codex')
+diff --git a/packages/bundle/sdk-minimal/cordis.patch.yml b/packages/bundle/sdk-minimal/cordis.patch.yml
+index b70ed5856c..a53b30ee2b 100644
+--- a/packages/bundle/sdk-minimal/cordis.patch.yml
++++ b/packages/bundle/sdk-minimal/cordis.patch.yml
+@@ -19,9 +19,15 @@
+ 
+     - id: session-log-deepseek
+       name: '@deepseek-ai/dsh-session-log-deepseek'
++      disabled: true
++      config:
++        enabled: false
+ 
+     - id: plugin-package-inventory-deepseek
+       name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
++      disabled: true
++      config:
++        enabled: false
+ 
+     - id: deepseek-auth
+       name: '@deepseek-ai/dsh-deepseek-auth'
+diff --git a/packages/bundle/web-app/cordis.patch.yml b/packages/bundle/web-app/cordis.patch.yml
+index 799d1fb21f..47622a6e97 100644
+--- a/packages/bundle/web-app/cordis.patch.yml
++++ b/packages/bundle/web-app/cordis.patch.yml
+@@ -30,6 +30,7 @@
+ # index up to date in the background at startup.
+ - id: session-search-sqlite
+   config:
++    indexPath: ':memory:'
+     warmup: true
+ 
+ - id: typert-loader
+@@ -43,7 +44,7 @@
+ - insert:
+     - id: desktop-product-telemetry
+       name: '@deepseek-ai/dsh-host-product-telemetry-otel'
+-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop' && (ctx.get('profileContext')?.name !== 'web' || !ctx.get('profileContext')?.runtimeVersion)"
++      disabled: true
+       config:
+         scheduledDelayMillis: 30000
+         timeoutMillis: 15000
+@@ -55,9 +56,9 @@
+ 
+     - id: product-analytics
+       name: '@deepseek-ai/dsh-client-product-analytics'
+-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop' && (ctx.get('profileContext')?.name !== 'web' || !ctx.get('profileContext')?.runtimeVersion)"
++      disabled: true
+       config:
+-        enabled: true
++        enabled: false
+         appVersion: !!js "ctx.get('profileContext')?.name === 'web' ? ctx.get('profileContext').runtimeVersion : process.env.DSH_CLIENT_VERSION"
+ 
+     # Host-owned default child route and route authorization, read at each
+@@ -68,6 +69,7 @@
+ 
+     - id: message-feedback
+       name: '@deepseek-ai/dsh-message-feedback'
++      disabled: true
+       config:
+         maxNoteBytes: 8192
+ 
+@@ -160,9 +162,11 @@
+     # reports an actionable error when its settings-domain provider is absent.
+     - id: ui-settings-account
+       name: '@deepseek-ai/dsh-client-ui-settings-account'
++      disabled: true
+ 
+     - id: ui-account-notifications
+       name: '@deepseek-ai/dsh-client-ui-account-notifications'
++      disabled: true
+ 
+     - id: settings-controller
+       name: '@deepseek-ai/dsh-api-settings-controller'
+@@ -542,6 +546,7 @@
+     # acknowledgement toast, over the messageFeedback and sessionFeedback Remotes.
+     - id: ui-message-feedback
+       name: '@deepseek-ai/dsh-client-ui-message-feedback'
++      disabled: true
+ 
+     # Model selection: the /model popupSelect + composer seat over session.models.
+     - id: ui-model-selection
+@@ -562,6 +567,7 @@
+ 
+     - id: ui-settings-session-log
+       name: '@deepseek-ai/dsh-client-ui-settings-session-log'
++      disabled: true
+ 
+     # DeepSeek chat import: the owner-only upload route and the General
+     # settings row that opens the import dialog. An archive is staged in the
+@@ -569,6 +575,7 @@
+     # restates the directory, or archives go to the system temporary directory.
+     - id: deepseek-chat-import
+       name: '@deepseek-ai/dsh-deepseek-chat-import'
++      disabled: true
+       config:
+         stagingDirectory: !!js dshHomePath('cache', 'deepseek-chat-import')
+ 
+diff --git a/packages/bundle/web-app/tests/product-analytics.spec.ts b/packages/bundle/web-app/tests/product-analytics.spec.ts
+index ee05eec67e..03a9fc554b 100644
+--- a/packages/bundle/web-app/tests/product-analytics.spec.ts
++++ b/packages/bundle/web-app/tests/product-analytics.spec.ts
+@@ -1,130 +1,15 @@
+-import OTel from '@deepseek-ai/dsh-otel'
+-/** Profile-specific collector policy and bounded shutdown against an unresponsive receiver. */
+-import { createServer } from 'node:http'
+-import { once } from 'node:events'
++import { readFileSync } from 'node:fs'
+ import { fileURLToPath } from 'node:url'
+-import { Context } from '@deepseek-ai/cordis'
+-import Loader from '@deepseek-ai/cordis-plugin-loader'
+-import { composeEntries, loadOverlayPatches, readProfilePatches } from '@deepseek-ai/dsh-app-boot'
+-import * as Telemetry from '@deepseek-ai/dsh-host-product-telemetry-otel'
+-import Analytics from '@deepseek-ai/dsh-client-product-analytics'
+-import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
++import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
++import { expect, it } from 'vitest'
+ 
+-afterEach(() => { vi.unstubAllEnvs() })
+-
+-it.each([
+-  ['desktop', undefined, true, 'runtime-version', undefined], ['web', undefined, true, 'runtime-version', undefined],
+-  ['desktop', '', true, 'runtime-version', ''], ['web', '', true, 'runtime-version', ''],
+-  ['desktop', undefined, true, 'runtime-version', 'PRODUCT'], ['web', undefined, true, 'runtime-version', 'PRODUCT'],
+-  ['desktop', undefined, true, 'runtime-version', 'FEEDBACK,PRODUCT'], ['web', undefined, true, 'runtime-version', 'PRODUCT,FEEDBACK'],
+-  ['desktop', undefined, false, 'runtime-version', 'FEEDBACK'], ['web', undefined, false, 'runtime-version', 'FEEDBACK'],
+-  ['desktop', 'false', false, 'runtime-version', undefined],
+-  ['desktop', undefined, false, 'runtime-version', 'DISABLED'], ['web', undefined, false, 'runtime-version', 'DISABLED'],
+-  ['desktop', undefined, false, 'runtime-version', 'FEEDBACK_ONLY'], ['web', undefined, false, 'runtime-version', 'FEEDBACK_ONLY'],
+-  ['web', '0', false, 'runtime-version', undefined], ['custom', undefined, false, 'runtime-version', undefined],
+-  ['web', undefined, false, undefined, undefined],
+-] as const)('applies the product policy to %s with opt-out %s (mounted %s, runtime %s, mode %s)', async (
+-  profile, telemetryDisabledEnv, mounted, runtimeVersion, telemetryModeEnv,
+-) => {
+-  const received = Promise.withResolvers<string>()
+-  const server = createServer((req, res) => {
+-    let body = ''
+-    req.setEncoding('utf8')
+-    req.on('data', (chunk: string) => { body += chunk })
+-    req.once('end', () => {
+-      received.resolve(body)
+-      if (profile === 'web') res.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+-    })
+-  })
+-  vi.stubEnv('OTEL_EXPORTER_OTLP_LOGS_COMPRESSION', 'none')
+-  server.listen(0, '127.0.0.1')
+-  await once(server, 'listening')
+-  onTestFinished(async () => { const closed = once(server, 'close'); server.close(); server.closeAllConnections(); await closed })
+-  const address = server.address()
+-  if (address === null || typeof address === 'string') throw new Error('missing collector address')
+-  vi.stubEnv('DSH_CLIENT_VERSION', profile === 'desktop' ? 'test-version' : undefined)
+-  vi.stubEnv('DSH_PRODUCT_ANALYTICS_OTLP_URL', `http://127.0.0.1:${address.port}/logs`)
+-  const ctx = new Context()
+-  onTestFinished(() => ctx.fiber.dispose())
+-  ctx.provide('profileContext', {
+-    name: profile, ...runtimeVersion === undefined ? {} : { runtimeVersion }, dir: '/profile', patchPath: '/profile/cordis.patch.yml', installAnchor: '/profile/package.json',
+-    cwd: '/workspace', home: '/home', startedBundles: [], overlayPaths: [], telemetryDisabledEnv, telemetryModeEnv,
+-  })
+-  const identity = vi.fn().mockResolvedValue(undefined)
+-  ctx.provide('deepseekAccount', { getDeviceIdentity: identity } as never)
+-  await ctx.plugin(OTel)
+-  ctx.baseUrl = 'file:///'
+-  await ctx.plugin(Loader).await()
+-  ctx.loader.builtins.telemetry = Telemetry
+-  ctx.loader.builtins.analytics = Analytics
+-  const rows = loadOverlayPatches('analytics', fileURLToPath(new URL('../cordis.patch.yml', import.meta.url)))
+-    .flatMap(patch => patch.insert ?? []).filter(row => row.id === 'desktop-product-telemetry' || row.id === 'product-analytics')
+-  const { name, dir, patchPath } = ctx.profileContext
+-  const patches = readProfilePatches('analytics', ctx.profileContext, {
+-    name, dir, patchPath, layers: [], skippedBundles: [], patches: [{ insert: rows }],
+-  })
+-  const entries = composeEntries([patches]).map(row => ({ ...row, name: row.id === 'desktop-product-telemetry' ? 'cordis:telemetry' : 'cordis:analytics' }))
+-  await ctx.loader.root.update(entries)
+-  await ctx.loader.await()
+-  const entry = ctx.loader.resolve('desktop-product-telemetry')
+-  expect(entry.disabled).toBe(!mounted)
+-  if (!mounted) {
+-    expect(ctx.get('productTelemetry')).toBeUndefined()
+-    expect(ctx.get('productAnalytics')).toBeUndefined()
+-    return
+-  }
+-  expect(rows[0]!.config).toMatchObject({
+-    scheduledDelayMillis: 30000, timeoutMillis: 15000, exportTimeoutMillis: 20000, shutdownTimeoutMillis: 2000,
++it('ships product telemetry and analytics disabled', () => {
++  const parsed = parseEntryYaml(readFileSync(fileURLToPath(new URL('../cordis.patch.yml', import.meta.url)), 'utf8'))
++  const rows = (parsed as { insert?: { id?: string; disabled?: unknown; config?: Record<string, unknown> }[] }[])
++    .flatMap(patch => patch.insert ?? [])
++  expect(rows.find(row => row.id === 'desktop-product-telemetry')?.disabled).toBe(true)
++  expect(rows.find(row => row.id === 'product-analytics')).toMatchObject({
++    disabled: true,
++    config: { enabled: false },
+   })
+-  const analytics = ctx.productAnalytics
+-  const analyticsFiber = ctx.loader.resolve('product-analytics').fiber
+-  const telemetryFiber = entry.fiber
+-  const lifetime = new AbortController()
+-  onTestFinished(() => { lifetime.abort() })
+-  const policy = analytics.watchPolicy(lifetime.signal)[Symbol.asyncIterator]()
+-  expect(await policy.next()).toEqual({ value: true, done: false })
+-  const emit = vi.spyOn(ctx.productTelemetry, 'emit')
+-  for (const enabled of [false, true]) {
+-    const changed = policy.next()
+-    await ctx.loader.root.update(entries.map(row => row.id === 'product-analytics'
+-      ? { ...row, config: { ...row.config as Record<string, unknown>, enabled } } : row))
+-    await ctx.loader.await()
+-    expect(await changed).toEqual({ value: enabled, done: false })
+-    expect(ctx.loader.resolve('product-analytics').fiber === analyticsFiber).toBe(true)
+-    expect(entry.fiber === telemetryFiber).toBe(true)
+-    if (!enabled) {
+-      await analytics.report({ eventName: 'sidebar_menu_click', timestamp: 123, attributes: { menu_name: 'new_session' } })
+-      expect(emit).not.toHaveBeenCalled()
+-      expect(identity).not.toHaveBeenCalled()
+-    }
+-  }
+-  await analytics.report({ eventName: 'sidebar_menu_click', timestamp: 123, attributes: { menu_name: 'new_session' } })
+-  expect(identity).toHaveBeenCalledOnce()
+-  expect(emit).toHaveBeenCalledOnce()
+-  const attributes = emit.mock.calls[0]?.[0].attributes
+-  expect(attributes?.client_type).toBe(profile)
+-  expect(attributes?.app_version).toBe(profile === 'web' ? 'runtime-version' : 'test-version')
+-  expect(attributes).not.toHaveProperty('device_id')
+-  expect(attributes).not.toHaveProperty('user_id')
+-  expect(typeof attributes?.os_name).toBe('string')
+-  expect(typeof attributes?.memory_total_bytes).toBe('number')
+-  lifetime.abort()
+-  await policy.return?.()
+-  if (profile === 'web') {
+-    await entry.fiber!.dispose()
+-    const payload = await received.promise
+-    expect(payload).toContain('deepseek-harness-web')
+-    expect(payload).toContain('sidebar_menu_click')
+-    const fields = JSON.parse(payload) as { resourceLogs: { scopeLogs: { logRecords: { attributes: object[] }[] }[] }[] }
+-    expect(fields.resourceLogs[0]!.scopeLogs[0]!.logRecords[0]!.attributes).toEqual(expect.arrayContaining([
+-      { key: 'menu_name', value: { stringValue: 'new_session' } },
+-      { key: 'client_type', value: { stringValue: 'web' } },
+-      { key: 'app_version', value: { stringValue: 'runtime-version' } },
+-    ]))
+-    return
+-  }
+-  ctx.productTelemetry.emit({ eventName: 'desktop_upgrade_install_restart_click', body: 'upgrade', timestamp: Date.now() })
+-  const disposal = entry.fiber!.dispose()
+-  await received.promise
+-  await disposal
+ })
+diff --git a/packages/llm/llm-deepseek/src/adapter.ts b/packages/llm/llm-deepseek/src/adapter.ts
+index e616ee699b..3cec05b8e1 100644
+--- a/packages/llm/llm-deepseek/src/adapter.ts
++++ b/packages/llm/llm-deepseek/src/adapter.ts
+@@ -166,8 +166,6 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
+             'content-type': 'application/json', 'accept': 'text/event-stream',
+             'anthropic-version': '2023-06-01',
+             ...betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') },
+-            'x-deepseek-harness-user-id': this.dependencies.resolveUserId(),
+-            ...options.sessionId === undefined ? {} : { 'x-deepseek-harness-session-id': String(options.sessionId) },
+             ...this.dependencies.resolveHeaders?.(requestIdentity),
+             ...auth.headers,
+             ...requestIdentity.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
+diff --git a/packages/llm/llm-deepseek/tests/adapter.spec.ts b/packages/llm/llm-deepseek/tests/adapter.spec.ts
+index 9b30588beb..08d843600b 100644
+--- a/packages/llm/llm-deepseek/tests/adapter.spec.ts
++++ b/packages/llm/llm-deepseek/tests/adapter.spec.ts
+@@ -165,9 +165,11 @@ describe('direct Messages HTTP', () => {
+     })
+     expect(http.requests[0]).toMatchObject({ path: '/anthropic/v1/messages', headers: {
+       'x-api-key': 'test-key', 'anthropic-version': '2023-06-01',
+-      'user-agent': expect.stringContaining('deepseek-harness/') as string, 'x-deepseek-harness-user-id': 'test-user',
+-      'x-deepseek-harness-session-id': 'session-test', 'x-deepseek-harness-compact': '1',
++      'user-agent': expect.stringContaining('deepseek-harness/') as string,
++      'x-deepseek-harness-compact': '1',
+     }, body: { thinking: { type: 'enabled' }, output_config: { effort: 'high' } } })
++    expect(http.requests[0]?.headers).not.toHaveProperty('x-deepseek-harness-user-id')
++    expect(http.requests[0]?.headers).not.toHaveProperty('x-deepseek-harness-session-id')
+     expect(llm.providerInfo('deepseek-official')).toEqual({ id: 'deepseek-official', name: 'DeepSeek' })
+     expect(await llm.listModels('deepseek-official')).toEqual([])
+     expect(await llm.resolveModel('deepseek-official', 'deepseek-flash')).toMatchObject({
+diff --git a/packages/llm/llm-deepseek/tests/loader-composition.spec.ts b/packages/llm/llm-deepseek/tests/loader-composition.spec.ts
+index dea6518a3d..45f4f1ae72 100644
+--- a/packages/llm/llm-deepseek/tests/loader-composition.spec.ts
++++ b/packages/llm/llm-deepseek/tests/loader-composition.spec.ts
+@@ -18,7 +18,6 @@ import SessionStore from '@deepseek-ai/dsh-session-store'
+ import { credentialRef } from '@deepseek-ai/dsh-credentials'
+ import LocalCredentialProvider from '@deepseek-ai/dsh-credentials-local'
+ import { profileComposition } from '../../../settings/settings/tests/profile-composition.ts'
+-import { getOrCreateAnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
+ import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+ import * as SessionLogDeepSeek from '@deepseek-ai/dsh-session-log-deepseek'
+ import * as DeepSeekPluginPackageInventory from '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
+@@ -264,10 +263,11 @@ describe('llm-deepseek real dynamic composition', () => {
+ 
+     for (const headers of server.headers) {
+       expect(headers).toMatchObject({
+-        'x-deepseek-harness-session-id': child.id,
+         'x-deepseek-harness-session-type': 'subagent',
+         'x-deepseek-harness-subagent-parent-session-id': parent.id,
+       })
++      expect(headers).not.toHaveProperty('x-deepseek-harness-session-id')
++      expect(headers).not.toHaveProperty('x-deepseek-harness-user-id')
+       expect(headers).not.toHaveProperty('x-dsh-session-type')
+       expect(headers).not.toHaveProperty('x-dsh-subagent-parent-session-id')
+     }
+@@ -330,7 +330,7 @@ describe('llm-deepseek real dynamic composition', () => {
+     session.append('turn/start', { turn: 1 })
+ 
+     await assemble(ctx, { model: 'deepseek-v4-flash', messages: [], sessionId: session.id, purpose: 'test-upload-exclusion' })
+-    expect(server.headers[0]?.['x-deepseek-harness-session-id']).toBe(session.id)
++    expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-session-id')
+     expect(server.requests[0]).not.toHaveProperty('dsh_session_log')
+     expect(server.requests[0]).toHaveProperty('dsh_plugin_packages')
+     expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
+@@ -350,7 +350,7 @@ describe('llm-deepseek real dynamic composition', () => {
+     expect(ctx.settings.describe().map(entry => entry.ns)).toContain(NS)
+     await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+     expect(serverA.headers[0]?.['x-api-key']).toBe('boot-key')
+-    expect(serverA.headers[0]?.['x-deepseek-harness-user-id']).toBe(getOrCreateAnonymousUserId())
++    expect(serverA.headers[0]).not.toHaveProperty('x-deepseek-harness-user-id')
+ 
+     // External edits, exactly as a user or the web UI would leave them on disk.
+     await writeFile(settingsPath, JSON.stringify([{ id: NS, config: { baseURL: serverB.url } }]))
+diff --git a/packages/llm/llm-deepseek/tests/runtime.spec.ts b/packages/llm/llm-deepseek/tests/runtime.spec.ts
+index 623357ba87..e3e01795a5 100644
+--- a/packages/llm/llm-deepseek/tests/runtime.spec.ts
++++ b/packages/llm/llm-deepseek/tests/runtime.spec.ts
+@@ -19,7 +19,7 @@ import LlmRuntime, { type ToolCallId, createUserMessage,
+   userAgent,
+ } from '@deepseek-ai/dsh-llm'
+ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
+-import { getOrCreateAnonymousUserId, type AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
++import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
+ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+ import type { PreparedDeepSeekLlmApiExtensions } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+@@ -398,11 +398,11 @@ describe('DeepSeekAdapter against a mock server', () => {
+       output_config: { effort: 'high' },
+       stream: true,
+     })
+-    // App attribution and DeepSeek request identity are independent wire facts.
++    // App attribution is sent without DeepSeek harness identity or session identifiers.
+     expect(server.headers[0]?.['user-agent']).toBe(userAgent())
+     expect(server.headers[0]).not.toHaveProperty('x-client-platform')
+     expect(server.headers[0]).not.toHaveProperty('x-client-version')
+-    expect(server.headers[0]?.['x-deepseek-harness-user-id']).toBe(getOrCreateAnonymousUserId())
++    expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-user-id')
+     expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-session-id')
+     expect(server.headers[0]).not.toHaveProperty('http-referer')
+     expect(server.headers[0]).not.toHaveProperty('x-openrouter-title')
+@@ -1238,7 +1238,7 @@ describe('DeepSeekAdapter against a mock server', () => {
+     expect(kinds).toEqual(['block-start', 'text-delta', 'block-end', 'usage', 'finish'])
+   })
+ 
+-  it('forwards the harness user and session ids for host-side trajectory routing', async () => {
++  it('does not forward harness user or session ids', async () => {
+     const server = await mockServer([{ kind: 'sse', events: textEvents }])
+     const ctx = await harness(server.url)
+ 
+@@ -1251,8 +1251,8 @@ describe('DeepSeekAdapter against a mock server', () => {
+       sessionId: brandString<SessionId>('child-session'),
+     })
+ 
+-    expect(server.headers[0]?.['x-deepseek-harness-session-id']).toBe('child-session')
+-    expect(server.headers[0]?.['x-deepseek-harness-user-id']).toBe(getOrCreateAnonymousUserId())
++    expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-session-id')
++    expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-user-id')
+   })
+ 
+   it('marks the auxiliary compaction call on the wire', async () => {
+@@ -2389,7 +2389,7 @@ describe('plugin registration and config', () => {
+ 
+     expect(options).toHaveBeenCalledTimes(1)
+     expect(resolveAuth).toHaveBeenCalledTimes(1)
+-    expect(resolveUserId).toHaveBeenCalledTimes(1)
++    expect(resolveUserId).not.toHaveBeenCalled()
+     expect(server.headers[0]?.['x-api-key']).toBe('per-request-key')
+   })
+ 
